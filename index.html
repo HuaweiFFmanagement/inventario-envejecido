@@ -298,6 +298,33 @@ function alertaBucket(alerta){
 function bucketLabel(b){
   return {critico:"Crítico", alta:"Alerta alta", baja:"Alerta", ok:"OK", novedad:"Novedad", transito:"En tránsito", otro:"Otro"}[b] || "Otro";
 }
+// Genera el mismo texto de ALERTA que el reporte antiguo, a partir únicamente de los días de antigüedad.
+// Se usa cuando el archivo cargado no trae su propia columna ALERTA (reportes más nuevos).
+function alertaFromDias(dias){
+  const d = Number(dias) || 0;
+  if(d > 180) return "🚨 CRITICO (+180 días)";
+  if(d > 150) return "🔴 ALERTA 4 (151-180 días)";
+  if(d > 120) return "🔴 ALERTA 3 (121-150 días)";
+  if(d > 90)  return "⚠ ALERTA 2 (91-120 días)";
+  if(d > 60)  return "⚠ ALERTA 1 (61-90 días)";
+  return "✓ OK (0-60 días)";
+}
+// Convierte un número serial de fecha de Excel (cuando la celda no viene formateada como fecha) a objeto Date.
+function excelSerialToDate(n){
+  const num = Number(n);
+  if(!num || isNaN(num)) return null;
+  const utcDays = Math.floor(num - 25569);
+  return new Date(utcDays * 86400 * 1000);
+}
+// Normaliza un valor de fecha que puede venir como Date, número serial de Excel, o texto.
+function coerceDateValue(v){
+  if(!v) return null;
+  if(v instanceof Date) return v;
+  if(typeof v === "number") return excelSerialToDate(v);
+  const n = Number(v);
+  if(!isNaN(n) && String(v).trim() !== "") return excelSerialToDate(n);
+  return v; // texto ya formateado
+}
 
 async function loadData(force){
   if(state.cache && !force) return state.cache;
@@ -602,7 +629,7 @@ function renderItemListInto(itemsWrap, items){
           <div class="item-tags">
             <span class="tag">${i.ct || ""}</span>
             ${i.sc ? `<span class="tag">${i.sc}</span>` : ""}
-            ${i.es && i.es !== "NINGUNO" ? `<span class="tag">${i.es}</span>` : ""}
+            ${i.es && i.es !== "NINGUNO" && i.es !== "NO APLICA" ? `<span class="tag">${i.es}</span>` : ""}
           </div>
         </div>
         <div class="days-tag"><div class="n">${i.da ?? "—"}</div><div class="t">días</div></div>
@@ -704,7 +731,7 @@ function renderAdminUpload(){
     card.innerHTML = `
       <label class="file-label" id="fileLabel">
         <b>Toca para elegir el archivo</b>
-        Reporte de seguimiento (.xlsx) — hoja "${SHEET_NAME}"
+        Reporte de inventario (.xlsx) — hoja "${SHEET_NAME}" o "Base"
       </label>
       <input type="file" id="fileInput" accept=".xlsx,.xls">
     `;
@@ -733,6 +760,8 @@ function renderAdminUpload(){
       <div class="pline"><span>Puntos de venta</span><b>${s.tiendas}</b></div>
       <div class="pline"><span>En estado crítico (+180 días)</span><b style="color:var(--crit)">${s.criticos}</b></div>
       <div class="pline"><span>Filas sin bodega / sin serial (omitidas)</span><b>${s.omitidas}</b></div>
+      ${s.vendidas ? `<div class="pline"><span>Unidades ya vendidas (excluidas automáticamente)</span><b>${s.vendidas}</b></div>` : ""}
+      ${s.isNewFormat ? `<div class="pline"><span style="color:var(--muted)">Formato detectado</span><b style="color:var(--muted)">Nuevo (sin ALERTA propia — calculada por días)</b></div>` : ""}
     </div>
   `;
 
@@ -760,6 +789,15 @@ function renderAdminUpload(){
   return wrap;
 }
 
+function pickSheet(wb){
+  // Soporta tanto el formato antiguo (hoja "BASE") como el nuevo (hoja "Base"), o cualquier variante de mayúsculas.
+  if(wb.Sheets["BASE"]) return wb.Sheets["BASE"];
+  if(wb.Sheets["Base"]) return wb.Sheets["Base"];
+  const match = wb.SheetNames.find(n => n.trim().toLowerCase() === "base");
+  if(match) return wb.Sheets[match];
+  return wb.Sheets[wb.SheetNames[0]];
+}
+
 function handleFile(file){
   if(!file) return;
   state.parseError = "";
@@ -768,7 +806,7 @@ function handleFile(file){
     try{
       const data = new Uint8Array(e.target.result);
       const wb = XLSX.read(data, {type:"array", cellDates:true});
-      const sheet = wb.Sheets[SHEET_NAME] || wb.Sheets[wb.SheetNames[0]];
+      const sheet = pickSheet(wb);
       const rawRows = XLSX.utils.sheet_to_json(sheet, {defval:null});
       if(!rawRows.length){ throw new Error("La hoja no tiene datos."); }
 
@@ -776,48 +814,70 @@ function handleFile(file){
       const map = {};
       headerKeys.forEach(h=>{ map[normHeader(h)] = h; });
       const findKey = (...cands) => { for(const c of cands){ if(map[c]) return map[c]; } return null; };
-      const precioKey = headerKeys.find(h => { const n = normHeader(h); return n.includes("precio") && n.includes("con") && n.includes("iva"); });
+      const precioConIvaKey = headerKeys.find(h => { const n = normHeader(h); return n.includes("precio") && n.includes("con") && n.includes("iva"); });
+
+      // Reporte "clásico" (IDC Seguimiento Promotoría): trae su propia columna ALERTA.
+      // Reporte "nuevo" (Informe Inventarios Tecnología): sin ALERTA/Observaciones/Unidades — se calculan.
+      const snKeyOld = findKey("serialnumber");
+      const snKeyNew = findKey("nseriefab", "noseriefab", "serie");
+      const alertaKeyOld = findKey("alerta");
+      const isNewFormat = !alertaKeyOld && !!snKeyNew;
 
       const K = {
-        sn: findKey("serialnumber"),
+        sn: alertaKeyOld ? snKeyOld : (snKeyNew || snKeyOld),
         material: findKey("material"),
         nombre: findKey("nombre"),
-        color: findKey("color"),
+        color: isNewFormat ? findKey("caracteristicas") : findKey("color"),
         bodega: findKey("bodega"),
         categoria: findKey("categoria"),
         subcategoria: findKey("subcategoria"),
-        escenario: findKey("escenariopromotor"),
+        escenario: isNewFormat ? findKey("promotortecnologia") : findKey("escenariopromotor"),
         template: findKey("template"),
+        subtitulo: isNewFormat ? findKey("textobrevedematerial") : findKey("template"),
         dias: findKey("diasdeantiguedad"),
         ultimoMov: findKey("ultimomovimiento"),
-        alerta: findKey("alerta"),
+        alerta: alertaKeyOld,
         unidades: findKey("unidadesdisponibles"),
         obs: findKey("observaciones"),
-        precio: precioKey
+        precio: precioConIvaKey || (isNewFormat ? findKey("precioventa") : null)
       };
-      if(!K.sn || !K.bodega){
-        throw new Error("No se reconocieron las columnas esperadas (SERIAL NUMBER / Bodega). Verifica que sea el archivo correcto.");
+      if(!K.sn || !K.bodega || !K.dias){
+        throw new Error("No se reconocieron las columnas esperadas (serial / Bodega / Días de antigüedad). Verifica que sea el archivo correcto.");
       }
 
       const rows = [];
       let omitidas = 0;
+      let vendidas = 0;
       rawRows.forEach(r=>{
         const sn = r[K.sn];
         const bodega = r[K.bodega];
         if(!sn || !bodega){ omitidas++; return; }
+
+        const diasRaw = K.dias ? r[K.dias] : null;
+        // En el reporte nuevo, esta misma columna trae el texto "Venta" para unidades ya vendidas
+        // (dejaron de ser inventario disponible) en vez de un número de días — esas filas se excluyen.
+        if(isNewFormat && typeof diasRaw === "string" && diasRaw.trim().toUpperCase() === "VENTA"){
+          vendidas++; return;
+        }
+        const dias = Number(diasRaw) || 0;
+
+        const nombreVal = K.nombre ? r[K.nombre] : (isNewFormat && K.template ? r[K.template] : "");
+        const alertaVal = isNewFormat ? alertaFromDias(dias) : (K.alerta ? r[K.alerta] : "");
+        const ultimoMovVal = K.ultimoMov ? coerceDateValue(r[K.ultimoMov]) : null;
+
         rows.push({
           sn: String(sn),
           mt: K.material ? r[K.material] : null,
-          nm: K.nombre ? r[K.nombre] : "",
-          cl: K.color ? r[K.color] : "",
+          nm: nombreVal || "",
+          cl: K.color ? (r[K.color] || "") : "",
           bd: String(bodega),
           ct: K.categoria ? r[K.categoria] : "",
           sc: K.subcategoria ? r[K.subcategoria] : "",
-          tp: K.template ? r[K.template] : "",
-          da: K.dias ? Number(r[K.dias])||0 : 0,
-          um: K.ultimoMov ? fmtDateOnly(r[K.ultimoMov]) : "",
-          al: K.alerta ? r[K.alerta] : "",
-          ud: K.unidades ? Number(r[K.unidades])||0 : 0,
+          tp: K.subtitulo ? r[K.subtitulo] : "",
+          da: dias,
+          um: ultimoMovVal ? fmtDateOnly(ultimoMovVal) : "",
+          al: alertaVal,
+          ud: K.unidades ? (Number(r[K.unidades]) || 0) : 1,
           pr: K.precio ? Number(r[K.precio])||0 : 0,
           ob: K.obs ? (r[K.obs]||"") : "",
           es: K.escenario ? r[K.escenario] : ""
@@ -828,7 +888,7 @@ function handleFile(file){
       const criticos = rows.filter(r=>alertaBucket(r.al)==="critico").length;
 
       state.parsedRows = rows;
-      state.parsedSummary = { total: rows.length, tiendas: tiendaSet.size, criticos, omitidas };
+      state.parsedSummary = { total: rows.length, tiendas: tiendaSet.size, criticos, omitidas, vendidas, isNewFormat };
       render();
     }catch(err){
       state.parseError = "No se pudo leer el archivo: " + err.message;
