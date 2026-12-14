@@ -187,6 +187,7 @@
   .item-foot{margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);
     display:flex;justify-content:space-between;align-items:flex-end;gap:8px;}
   .item-sn{font-size:11px;color:var(--muted);font-family: ui-monospace, SFMono-Regular, Menlo, monospace;}
+  .item-units{font-size:14px;font-weight:700;color:var(--ink);}
   .item-price{font-size:14px;font-weight:800;white-space:nowrap;}
   .item-obs{font-size:11.5px;color:var(--red-dark);margin-top:8px;background:#FFF6F5;padding:7px 9px;border-radius:8px;line-height:1.4;}
   .alerta-label{font-size:11px;font-weight:700;margin-top:6px;}
@@ -247,6 +248,9 @@ let state = {
   loading: false,
   selectedSlug: null,
   filter: "todos",
+  catFilter: "todas",
+  viewMode: "detalle",     // "detalle" (por unidad/serial) o "referencia" (agrupado y priorizado)
+  refSort: "prioridad",    // dentro de "referencia": "prioridad" o "categoria"
   sort: "dias",
   search: "",
   storeSearch: "",
@@ -431,24 +435,92 @@ function subHeader(title, subtitle, onBack){
 
 /* ============ PROMOTOR: BUSCAR TIENDA ============ */
 function goToStore(slug){
-  state.selectedSlug = slug; state.filter="todos"; state.search=""; state.storeSearch=""; state.view="promotor-detail"; render();
+  state.selectedSlug = slug; state.filter="todos"; state.catFilter="todas"; state.viewMode="detalle";
+  state.refSort="prioridad"; state.search=""; state.storeSearch=""; state.view="promotor-detail"; render();
+}
+
+// Clasifica cada referencia en uno de los 4 grupos que pide Sebas, a partir de Categoria/Sub-categoria/nombre.
+function categoriaGrupo(item){
+  const blob = [item.ct, item.sc, item.nm, item.tp].filter(Boolean).join(" ").toUpperCase();
+  if(blob.includes("SMARTPHONE") || blob.includes("CELULAR") || /\bPHONE\b/.test(blob)) return "smartphones";
+  if(blob.includes("SMARTWATCH") || blob.includes("SMARTBAND") || blob.includes("BAND") || blob.includes("WATCH")) return "wearables";
+  if(blob.includes("TABLET")) return "tablets";
+  if(blob.includes("AUDIFONO") || blob.includes("AUDIO") || blob.includes("FREEBUDS") || blob.includes("FREECLIP") || blob.includes("PARLANTE") || blob.includes("SOUND")) return "audio";
+  return "otros";
+}
+const CAT_GRUPOS = [
+  ["todas","Todas"], ["smartphones","Smartphones"], ["wearables","Wearables"], ["tablets","Tablets"], ["audio","Audio"]
+];
+function catGrupoLabel(g){
+  return {smartphones:"Smartphones", wearables:"Wearables", tablets:"Tablets", audio:"Audio", otros:"Otros"}[g] || "Otros";
+}
+const BUCKET_ORDER = ["critico","alta","baja","ok","novedad","transito","otro"];
+
+// Agrupa las unidades individuales de una tienda por referencia (nombre + color), para la vista "Por referencia".
+// Cada referencia agregada toma como prioridad la de su unidad más crítica, y suma el total de unidades.
+function aggregateByReferencia(items){
+  const groups = {};
+  items.forEach(i=>{
+    const key = (i.nm||"—") + "||" + (i.cl||"");
+    if(!groups[key]){
+      groups[key] = { nm:i.nm, cl:i.cl, tp:i.tp, ct:i.ct, sc:i.sc, unidades:0, maxDias:0, worstBucket:null, worstAl:"", precio:i.pr, grupo: categoriaGrupo(i) };
+    }
+    const g = groups[key];
+    g.unidades += (Number(i.ud)||1);
+    const d = Number(i.da)||0;
+    if(d > g.maxDias) g.maxDias = d;
+    if(!g.precio) g.precio = i.pr;
+    const curBucket = alertaBucket(i.al);
+    if(g.worstBucket === null || BUCKET_ORDER.indexOf(curBucket) < BUCKET_ORDER.indexOf(g.worstBucket)){
+      g.worstBucket = curBucket;
+      g.worstAl = i.al;
+    }
+  });
+  return Object.values(groups);
+}
+
+// Coincidencia por palabras: cada palabra escrita debe calzar con el INICIO de alguna palabra
+// del nombre de la tienda, en el mismo orden (no hace falta que estén pegadas).
+// Así "CAV Al" sí encuentra "CAV BOGOTA ALAMOS", aunque "BOGOTA" quede en medio.
+function wordMatch(name, q){
+  const nameWords = name.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const queryWords = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if(!queryWords.length) return { matched:true, firstWordHit:true };
+  let wi = 0;
+  let firstWordHit = false;
+  nameWords.forEach((nw, ni)=>{
+    if(wi < queryWords.length && nw.startsWith(queryWords[wi])){
+      if(wi === 0 && ni === 0) firstWordHit = true;
+      wi++;
+    }
+  });
+  return { matched: wi === queryWords.length, firstWordHit };
 }
 
 function rankStores(tiendas, q){
   if(!q) return tiendas.slice().sort((a,b)=> a.nombre.localeCompare(b.nombre));
-  const ql = q.toLowerCase();
   return tiendas
-    .filter(t => t.nombre.toLowerCase().includes(ql))
-    .map(t => ({ t, rank: t.nombre.toLowerCase().startsWith(ql) ? 0 : 1 }))
-    .sort((a,b)=> a.rank - b.rank || a.t.nombre.localeCompare(b.t.nombre))
+    .map(t => ({ t, m: wordMatch(t.nombre, q) }))
+    .filter(x => x.m.matched)
+    .sort((a,b)=> (b.m.firstWordHit - a.m.firstWordHit) || a.t.nombre.localeCompare(b.t.nombre))
     .map(x=>x.t);
 }
 
 function highlight(name, q){
   if(!q) return name;
-  const idx = name.toLowerCase().indexOf(q.toLowerCase());
-  if(idx === -1) return name;
-  return name.slice(0,idx) + "<mark>" + name.slice(idx, idx+q.length) + "</mark>" + name.slice(idx+q.length);
+  const queryWords = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if(!queryWords.length) return name;
+  const tokens = name.split(/(\s+)/); // conserva los espacios como tokens propios
+  let wi = 0;
+  return tokens.map(tok=>{
+    if(/^\s+$/.test(tok) || tok === "") return tok;
+    if(wi < queryWords.length && tok.toLowerCase().startsWith(queryWords[wi])){
+      const len = queryWords[wi].length;
+      wi++;
+      return "<mark>" + tok.slice(0,len) + "</mark>" + tok.slice(len);
+    }
+    return tok;
+  }).join("");
 }
 
 function renderStoreSearch(){
@@ -560,43 +632,83 @@ function renderStoreDetail(){
   `;
   content.appendChild(summary);
 
-  // chips
-  const chips = [
-    ["todos","Todos"], ["critico","Crítico"], ["alta","Alerta alta"], ["baja","Alerta"], ["ok","OK"], ["novedad","Novedad"]
-  ];
-  const chipRow = el("div","chip-row");
-  chips.forEach(([key,label])=>{
-    const c = el("div", "chip" + (state.filter===key?" active":""), label);
-    c.onclick = ()=>{ state.filter = key; render(); };
-    chipRow.appendChild(c);
+  // Vista: lista por unidad (como siempre) vs. agrupada y priorizada por referencia
+  const viewRow = el("div","chip-row");
+  [["detalle","Detalle por unidad"], ["referencia","Por referencia"]].forEach(([key,label])=>{
+    const c = el("div", "chip" + (state.viewMode===key?" active":""), label);
+    c.onclick = ()=>{ state.viewMode = key; render(); };
+    viewRow.appendChild(c);
   });
-  content.appendChild(chipRow);
+  content.appendChild(viewRow);
+
+  // Filtro por categoría de producto (aplica en ambas vistas)
+  const catRow = el("div","chip-row");
+  CAT_GRUPOS.forEach(([key,label])=>{
+    const c = el("div", "chip" + (state.catFilter===key?" active":""), label);
+    c.onclick = ()=>{ state.catFilter = key; render(); };
+    catRow.appendChild(c);
+  });
+  content.appendChild(catRow);
+
+  // chips de nivel de alerta — solo tienen sentido en la vista por unidad
+  if(state.viewMode === "detalle"){
+    const chips = [
+      ["todos","Todos"], ["critico","Crítico"], ["alta","Alerta alta"], ["baja","Alerta"], ["ok","OK"], ["novedad","Novedad"]
+    ];
+    const chipRow = el("div","chip-row");
+    chips.forEach(([key,label])=>{
+      const c = el("div", "chip" + (state.filter===key?" active":""), label);
+      c.onclick = ()=>{ state.filter = key; render(); };
+      chipRow.appendChild(c);
+    });
+    content.appendChild(chipRow);
+  }
 
   const search = el("input","search-box");
   search.placeholder = "Buscar producto o serial…";
   search.value = state.search;
-  search.oninput = (e)=>{ state.search = e.target.value; renderItemListInto(itemsWrap, items); };
   content.appendChild(search);
 
   const sortRow = el("div","sort-row");
-  const sel = document.createElement("select");
-  sel.className = "sort-select";
-  sel.innerHTML = `<option value="dias">Ordenar: días ↓</option><option value="nombre">Ordenar: nombre A-Z</option>`;
-  sel.value = state.sort;
-  sel.onchange = (e)=>{ state.sort = e.target.value; renderItemListInto(itemsWrap, items); };
-  sortRow.appendChild(sel);
+  if(state.viewMode === "detalle"){
+    const sel = document.createElement("select");
+    sel.className = "sort-select";
+    sel.innerHTML = `<option value="dias">Ordenar: días ↓</option><option value="nombre">Ordenar: nombre A-Z</option>`;
+    sel.value = state.sort;
+    sel.onchange = (e)=>{ state.sort = e.target.value; render(); };
+    sortRow.appendChild(sel);
+  }else{
+    const sel = document.createElement("select");
+    sel.className = "sort-select";
+    sel.innerHTML = `<option value="prioridad">Ordenar: prioridad ↓</option><option value="categoria">Agrupar por categoría</option>`;
+    sel.value = state.refSort;
+    sel.onchange = (e)=>{ state.refSort = e.target.value; render(); };
+    sortRow.appendChild(sel);
+  }
   content.appendChild(sortRow);
 
   const itemsWrap = el("div","item-list");
   content.appendChild(itemsWrap);
-  renderItemListInto(itemsWrap, items);
+
+  if(state.viewMode === "detalle"){
+    search.oninput = (e)=>{ state.search = e.target.value; renderItemListInto(itemsWrap, items); };
+    renderItemListInto(itemsWrap, items);
+  }else{
+    search.oninput = (e)=>{ state.search = e.target.value; renderReferenciaListInto(itemsWrap, items); };
+    renderReferenciaListInto(itemsWrap, items);
+  }
 
   wrap.appendChild(content);
   return wrap;
 }
 
+function filterByCategoria(list){
+  if(state.catFilter === "todas") return list;
+  return list.filter(i => categoriaGrupo(i) === state.catFilter);
+}
+
 function renderItemListInto(itemsWrap, items){
-  let list = items.slice();
+  let list = filterByCategoria(items.slice());
   if(state.filter !== "todos"){
     list = list.filter(i => alertaBucket(i.al) === state.filter);
   }
@@ -646,6 +758,68 @@ function renderItemListInto(itemsWrap, items){
     `;
     itemsWrap.appendChild(card);
   });
+}
+
+// Vista "Por referencia": agrupa las unidades por producto+color y las ordena de más a menos crítica,
+// opcionalmente agrupadas por categoría (Smartphones / Wearables / Tablets / Audio / Otros).
+function renderReferenciaListInto(itemsWrap, items){
+  let base = filterByCategoria(items.slice());
+  const q = state.search.trim().toLowerCase();
+  if(q){
+    base = base.filter(i => (i.nm+" "+i.cl+" "+i.tp).toLowerCase().includes(q));
+  }
+  let refs = aggregateByReferencia(base);
+
+  itemsWrap.innerHTML = "";
+  if(!refs.length){
+    const empty = el("div","empty-state");
+    empty.innerHTML = `<div class="big">✅</div><p>No hay referencias en esta categoría.</p>`;
+    itemsWrap.appendChild(empty);
+    return;
+  }
+
+  const byPriority = (a,b)=> (BUCKET_ORDER.indexOf(a.worstBucket) - BUCKET_ORDER.indexOf(b.worstBucket)) || (b.maxDias - a.maxDias);
+
+  if(state.refSort === "prioridad"){
+    refs.sort(byPriority);
+    refs.forEach(r => itemsWrap.appendChild(buildRefCard(r)));
+  }else{
+    const groupOrder = ["smartphones","wearables","tablets","audio","otros"];
+    const byGroup = {};
+    refs.forEach(r => { (byGroup[r.grupo] = byGroup[r.grupo]||[]).push(r); });
+    groupOrder.forEach(g=>{
+      if(!byGroup[g] || !byGroup[g].length) return;
+      const section = el("div","list-caption", catGrupoLabel(g) + ` (${byGroup[g].length})`);
+      section.style.marginTop = "18px";
+      itemsWrap.appendChild(section);
+      byGroup[g].sort(byPriority).forEach(r => itemsWrap.appendChild(buildRefCard(r)));
+    });
+  }
+}
+
+function buildRefCard(r){
+  const card = el("div", "item-card b-" + r.worstBucket);
+  card.innerHTML = `
+    <div class="item-top">
+      <div>
+        <div class="item-title">${r.nm || "—"} · ${r.cl || ""}</div>
+        <div class="item-sku">${r.tp || ""}</div>
+        <div class="item-tags">
+          <span class="tag">${catGrupoLabel(r.grupo)}</span>
+          ${r.sc ? `<span class="tag">${r.sc}</span>` : ""}
+        </div>
+      </div>
+      <div class="days-tag"><div class="n">${r.maxDias ?? "—"}</div><div class="t">días máx.</div></div>
+    </div>
+    <div class="alerta-label" style="color:${bucketColor(r.worstBucket)}">${r.worstAl || ""}</div>
+    <div class="item-foot">
+      <div>
+        <div class="item-units">${r.unidades} unidad${r.unidades===1?"":"es"} para mover</div>
+      </div>
+      <div class="item-price">${fmtMoney(r.precio)}</div>
+    </div>
+  `;
+  return card;
 }
 
 function bucketColor(b){
